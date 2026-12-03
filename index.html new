@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Hand Effects</title>
+<style>
+:root{--bg:#150f24;--ink:#fff;--pink:#ff4d8d;--cyan:#38e8ff}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+canvas#c{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;display:none}
+video{display:none}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;gap:18px;padding:32px;padding-top:max(32px,env(safe-area-inset-top))}
+#start h1{font-size:clamp(40px,12vw,72px);line-height:1;letter-spacing:-.03em}
+#start p{max-width:34ch;line-height:1.5;opacity:.85}
+ul{list-style:none;padding:0;display:grid;gap:8px;max-width:34ch}
+li{padding:10px 14px;border-radius:12px;background:rgba(255,255,255,.07)}
+button{font:inherit;font-weight:700;border:0;border-radius:999px;padding:16px 28px;background:var(--pink);color:#fff;width:fit-content}
+button:focus-visible{outline:3px solid var(--cyan);outline-offset:3px}
+#msg{min-height:1.4em;color:var(--cyan);font-size:14px}
+#hud{position:fixed;left:0;right:0;bottom:0;padding:12px 14px calc(12px + env(safe-area-inset-bottom));display:none;gap:10px;align-items:center;justify-content:space-between;background:linear-gradient(transparent,rgba(0,0,0,.6));font-size:13px;text-shadow:0 1px 3px #000}
+#hud button{padding:10px 16px;font-size:13px;background:rgba(255,255,255,.2)}
+#efek{position:fixed;top:max(12px,env(safe-area-inset-top));left:14px;display:none;font-weight:700;text-shadow:0 1px 4px #000}
+</style>
+</head>
+<body>
+<div id="start">
+  <h1>Hand Effects</h1>
+  <p>Arahkan tangan ke kamera depan, lalu coba tiga gestur ini.</p>
+  <ul>
+    <li>Jempol ke bawah: hujan deras dan petir</li>
+    <li>Dua tangan membentuk hati: love imut dan bintang</li>
+    <li>Telunjuk dan kelingking naik: disko, latar berganti, kamu tetap di depan</li>
+  </ul>
+  <button id="go">Nyalakan kamera</button>
+  <div id="msg" role="status"></div>
+</div>
+<video id="v" playsinline muted></video>
+<canvas id="c"></canvas>
+<div id="efek"></div>
+<div id="hud"><span>Jempol bawah, love, metal</span><span><button id="garis">Garis tangan</button> <button id="flip">Balik kamera</button></span></div>
+
+<script type="module">
+import { HandLandmarker, ImageSegmenter, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $ = id => document.getElementById(id), R = Math.random;
+const v = $("v"), c = $("c"), ctx = c.getContext("2d"), msg = $("msg");
+const mkc = () => document.createElement("canvas");
+const pc = mkc(), pctx = pc.getContext("2d"), sc = mkc(), sctx = sc.getContext("2d", { willReadFrequently: true }), mk = mkc(), mkx = mk.getContext("2d");
+const NAMA = ["Jempol", "Telunjuk", "Tengah", "Manis", "Kelingking"];
+const EDGES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const W_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const HAND = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+const SEG = "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite";
+let landmarker, seg = null, facing = "user", stream, showLines = true, lastT = -1, sw = 256, sh = 256, inv = null, mid;
+
+// ---------- kamera & model
+async function startCam() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width: { ideal: 960 }, height: { ideal: 1280 } }, audio: false });
+  v.srcObject = stream; await v.play();
+  const w = c.width = pc.width = v.videoWidth, h = c.height = pc.height = v.videoHeight;
+  sw = 256; sh = Math.round(256 * h / w); sc.width = mk.width = sw; sc.height = mk.height = sh;
+  mid = mkx.createImageData(sw, sh); rain.init(w, h);
+}
+async function make(Cls, url, extra, fs) {
+  let last;
+  for (const delegate of ["GPU", "CPU"]) {
+    try { return await Cls.createFromOptions(fs, { baseOptions: { modelAssetPath: url, delegate }, runningMode: "VIDEO", ...extra }); }
+    catch (e) { last = e; }
+  }
+  throw last;
+}
+$("go").onclick = async () => {
+  $("go").disabled = true;
+  try {
+    msg.textContent = "Memuat model tangan…";
+    const fs = await FilesetResolver.forVisionTasks(W_URL);
+    landmarker = await make(HandLandmarker, HAND, { numHands: 2, minHandDetectionConfidence: .6, minTrackingConfidence: .6 }, fs);
+    msg.textContent = "Memuat model latar…";
+    try { seg = await make(ImageSegmenter, SEG, { outputConfidenceMasks: true, outputCategoryMask: false }, fs); } catch { seg = null; }
+    msg.textContent = "Meminta izin kamera…";
+    await startCam();
+    $("start").style.display = "none";
+    c.style.display = "block"; $("hud").style.display = "flex"; $("efek").style.display = "block";
+    requestAnimationFrame(loop);
+  } catch (e) {
+    $("go").disabled = false;
+    msg.textContent = "Gagal: " + (e.name === "NotAllowedError" ? "izin kamera ditolak. Aktifkan di pengaturan browser." : e.message + " (halaman harus dibuka lewat HTTPS)");
+  }
+};
+$("garis").onclick = () => showLines = !showLines;
+$("flip").onclick = async () => { facing = facing === "user" ? "environment" : "user"; await startCam(); };
+
+// ---------- gestur
+const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const size = p => d(p[0], p[9]) + 1e-6;
+function up(p) {
+  const r = [d(p[4], p[17]) > d(p[3], p[17]) * 1.1];
+  for (const [t, q] of [[8,6],[12,10],[16,14],[20,18]]) r.push(d(p[t], p[0]) > d(p[q], p[0]) * 1.05);
+  return r;
+}
+const thumbDown = p => { const u = up(p); return u[0] && !u.slice(1).some(Boolean) && p[4].y > p[0].y + size(p) * .5; };
+const metal = p => { const u = up(p); return u[1] && u[4] && !u[2] && !u[3]; };
+function love(h) {
+  if (h.length < 2) return false;
+  const [a, b] = h, s = (size(a) + size(b)) / 2;
+  return d(a[8], b[8]) < s * .9 && d(a[4], b[4]) < s && a[4].y > a[8].y && b[4].y > b[8].y;
+}
+
+// ---------- hujan deras + percikan besar + petir realistis
+function bolt(x, y, ang, len, wd, out) {
+  const pts = [[x, y]]; let px = x, py = y;
+  for (let dd = 0; dd < len;) {
+    const st = 14 + R() * 16, a = ang + (R() - .5) * .9;
+    px += Math.sin(a) * st; py += Math.cos(a) * st; dd += st; pts.push([px, py]);
+    if (wd > 1.3 && R() < .1) bolt(px, py, ang + (R() < .5 ? -1 : 1) * (.3 + R() * .7), (len - dd) * .5, wd * .55, out);
+  }
+  out.push({ pts, wd });
+}
+const rain = {
+  drops: [], rings: [], sp: [], bolt: [], w: 0, h: 0, t0: 0, next: 0,
+  mk(any) { const l = 28 + R() * 32; return { x: R() * (this.w + 220), y: any ? R() * this.h : -l - R() * this.h * .3, l, k: 2 + R() * 2.4, v: 26 + R() * 16, hy: this.h * (.9 + R() * .1) }; },
+  init(w, h) { this.w = w; this.h = h; this.drops = Array.from({ length: 150 }, () => this.mk(true)); },
+  splash(x, y) {
+    if (this.rings.length < 40) this.rings.push({ x, y, r: 3, a: 1, m: 26 + R() * 34 });
+    for (let i = 0; i < 6 && this.sp.length < 260; i++) this.sp.push({ x, y, vx: (R() - .5) * 11, vy: -(5 + R() * 10), r: 2 + R() * 3.4, a: 1 });
+  },
+  draw() {
+    const { w, h } = this, now = performance.now();
+    ctx.fillStyle = "rgba(6,10,28,.45)"; ctx.fillRect(0, 0, w, h);
+    if (now > this.next) {
+      this.bolt = []; bolt(w * (.15 + R() * .7), 0, (R() - .5) * .3, h * (.6 + R() * .3), 3.4, this.bolt);
+      this.t0 = now; this.next = now + 1200 + R() * 2400;
+    }
+    const dt = now - this.t0; let I = Math.exp(-dt / 160); if (dt > 90 && dt < 135) I *= .25;
+    if (I > .06) {
+      ctx.save(); ctx.globalCompositeOperation = "lighter"; ctx.lineJoin = ctx.lineCap = "round";
+      for (const [col, m, al] of [["90,130,255", 9, .1], ["150,185,255", 4, .3], ["255,255,255", 1, 1]]) {
+        ctx.strokeStyle = `rgba(${col},${al * I})`;
+        for (const b of this.bolt) { ctx.lineWidth = b.wd * m; ctx.beginPath(); b.pts.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.stroke(); }
+      }
+      ctx.fillStyle = `rgba(150,175,255,${.38 * I})`; ctx.fillRect(0, 0, w, h); ctx.restore();
+    }
+    ctx.lineCap = "round"; ctx.strokeStyle = "rgba(210,228,248,.8)";
+    for (const o of this.drops) {
+      o.y += o.v; o.x -= o.v * .25;
+      if (o.y >= o.hy) { this.splash(o.x, o.hy); Object.assign(o, this.mk(false)); }
+      ctx.lineWidth = o.k; ctx.beginPath(); ctx.moveTo(o.x, o.y); ctx.lineTo(o.x + o.l * .25, o.y - o.l); ctx.stroke();
+    }
+    this.rings = this.rings.filter(q => (q.r += 2.2, q.a -= .045) && q.a > 0);
+    for (const q of this.rings) { ctx.strokeStyle = `rgba(225,238,255,${q.a * .85})`; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.ellipse(q.x, q.y, q.r, q.r * .35, 0, 0, 7); ctx.stroke(); }
+    this.sp = this.sp.filter(q => (q.x += q.vx, q.y += q.vy, q.vy += .9, q.a -= .04) && q.a > 0);
+    for (const q of this.sp) { ctx.fillStyle = `rgba(220,236,255,${q.a})`; ctx.beginPath(); ctx.arc(q.x, q.y, q.r, 0, 7); ctx.fill(); }
+  }
+};
+
+// ---------- love imut HD + bintang
+function makeHeart(c1, c2) {
+  const s = mkc(); s.width = s.height = 256; const g = s.getContext("2d");
+  g.beginPath();
+  for (let i = 0; i <= 60; i++) {
+    const t = i / 60 * 6.2832, px = 16 * Math.sin(t) ** 3, py = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
+    i ? g.lineTo(128 + px * 7, 110 - py * 7) : g.moveTo(128 + px * 7, 110 - py * 7);
+  }
+  g.closePath();
+  const gr = g.createRadialGradient(100, 80, 10, 128, 128, 150); gr.addColorStop(0, c1); gr.addColorStop(1, c2);
+  g.fillStyle = gr; g.fill(); g.lineWidth = 7; g.strokeStyle = "rgba(255,255,255,.9)"; g.stroke();
+  g.fillStyle = "rgba(255,255,255,.55)"; g.beginPath(); g.ellipse(86, 70, 22, 12, -.6, 0, 7); g.fill();
+  for (const x of [100, 156]) { g.fillStyle = "#3a1530"; g.beginPath(); g.ellipse(x, 122, 9, 12, 0, 0, 7); g.fill(); g.fillStyle = "#fff"; g.beginPath(); g.arc(x + 3, 117, 3.5, 0, 7); g.fill(); }
+  g.fillStyle = "rgba(255,90,140,.45)";
+  for (const x of [84, 172]) { g.beginPath(); g.ellipse(x, 142, 13, 8, 0, 0, 7); g.fill(); }
+  g.strokeStyle = "#3a1530"; g.lineWidth = 4; g.lineCap = "round"; g.beginPath(); g.arc(128, 136, 11, .15 * Math.PI, .85 * Math.PI); g.stroke();
+  return s;
+}
+const SPR = [["#ffb3d1", "#ff4d8d"], ["#ffc2e0", "#ff69b4"], ["#ffd0b8", "#ff6b81"], ["#e8c4ff", "#ff7ac8"]].map(a => makeHeart(...a));
+const hearts = [], stars = [], SC = ["#fff", "#fff3a0", "#ffd1ec", "#c9f3ff"];
+function spawnLove(x, y, n) {
+  for (let i = 0; i < n; i++) hearts.push({ x: x + (R() - .5) * 90, y: y + (R() - .5) * 60, vy: 1.4 + R() * 2.6, vx: R() - .5, s: 34 + R() * 46, rot: (R() - .5) * .5, life: 1, sp: SPR[i % 4] });
+  for (let i = 0; i < n * 2; i++) stars.push({ x: x + (R() - .5) * 170, y: y + (R() - .5) * 130, vy: .4 + R() * 1.6, vx: (R() - .5) * 1.2, r: 4 + R() * 9, life: 1, ph: R() * 6, c: SC[i % 4] });
+}
+function star(x, y, r, rot, a, col) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(rot); ctx.globalAlpha = a; ctx.fillStyle = col; ctx.beginPath();
+  for (let i = 0; i < 8; i++) { const q = i % 2 ? r * .28 : r, an = i * Math.PI / 4; ctx.lineTo(Math.sin(an) * q, -Math.cos(an) * q); }
+  ctx.closePath(); ctx.fill(); ctx.restore();
+}
+function drawLove() {
+  ctx.imageSmoothingQuality = "high";
+  for (let i = hearts.length - 1; i >= 0; i--) {
+    const o = hearts[i]; o.y -= o.vy; o.x += o.vx + Math.sin(o.y / 25) * .8; o.life -= .011;
+    if (o.life <= 0) { hearts.splice(i, 1); continue; }
+    ctx.save(); ctx.globalAlpha = Math.min(1, o.life * 1.6); ctx.translate(o.x, o.y); ctx.rotate(o.rot + Math.sin(o.y / 30) * .12);
+    ctx.drawImage(o.sp, -o.s / 2, -o.s / 2, o.s, o.s); ctx.restore();
+  }
+  ctx.save(); ctx.globalCompositeOperation = "lighter";
+  for (let i = stars.length - 1; i >= 0; i--) {
+    const o = stars[i]; o.y -= o.vy; o.x += o.vx; o.life -= .014;
+    if (o.life <= 0) { stars.splice(i, 1); continue; }
+    const tw = .6 + .4 * Math.sin(o.life * 22 + o.ph), a = Math.min(1, o.life * 2);
+    star(o.x, o.y, o.r * tw * 1.9, 0, a * .25, o.c); star(o.x, o.y, o.r * tw, o.ph, a, o.c);
+  }
+  ctx.restore();
+  if (hearts.length > 160) hearts.splice(0, hearts.length - 160);
+  if (stars.length > 260) stars.splice(0, stars.length - 260);
+}
+
+// ---------- disko: latar baru, lampu atas, 3 lampu sorot putih, orang tetap di depan
+function glow(x, y, r, c0, a) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r); g.addColorStop(0, c0 + a + ")"); g.addColorStop(.4, c0 + a * .35 + ")"); g.addColorStop(1, c0 + "0)");
+  ctx.fillStyle = g; ctx.fillRect(x - r, y - r, r * 2, r * 2);
+}
+function beam(x, y, ang, L, half, c0, a) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(ang);
+  const g = ctx.createLinearGradient(0, 0, 0, L); g.addColorStop(0, c0 + a + ")"); g.addColorStop(.5, c0 + a * .35 + ")"); g.addColorStop(1, c0 + "0)");
+  ctx.fillStyle = g; ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(-L * Math.tan(half), L); ctx.lineTo(L * Math.tan(half), L); ctx.closePath(); ctx.fill(); ctx.restore();
+}
+function discoBG(t) {
+  const w = c.width, h = c.height, g = ctx.createLinearGradient(0, 0, 0, h);
+  g.addColorStop(0, "#1b0a3d"); g.addColorStop(1, "#04020c"); ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = "#0b0716"; ctx.fillRect(0, 0, w, h * .03);
+  ctx.save(); ctx.globalCompositeOperation = "lighter";
+  for (let i = 0; i < 12; i++) {
+    const x = ((i * 97 + t * 14 * (i % 3 + 1)) % (w + 80)) - 40, y = (Math.sin(t * .6 + i) * .5 + .5) * h * .8 + h * .1;
+    glow(x, y, 26 + (i % 4) * 12, `hsla(${(t * 40 + i * 35) % 360},100%,60%,`, .3);
+  }
+  [.25, .5, .75].forEach((p, i) => {
+    const x = p * w; beam(x, 0, Math.sin(t * 1.1 + i * 2.1) * .5, h * 1.25, .2, "rgba(255,255,255,", .6); glow(x, h * .015, 80, "rgba(255,255,255,", 1);
+  });
+  for (let i = 0; i < 8; i++) {
+    const x = (i + .5) / 8 * w, on = Math.sin(t * 5 + i * 1.9) > -.3, col = `hsla(${(t * 50 + i * 45) % 360},100%,60%,`;
+    if (on) { beam(x, h * .015, Math.sin(t * 2 + i) * .6, h * .9, .09, col, .45); glow(x, h * .015, 70, col, .95); }
+    else glow(x, h * .015, 14, col, .25);
+  }
+  ctx.restore();
+}
+function segment() {
+  sctx.drawImage(v, 0, 0, sw, sh);
+  seg.segmentForVideo(sc, performance.now(), r => {
+    const ms = r.confidenceMasks, m = ms[ms.length > 1 ? 1 : 0], a = m.getAsFloat32Array(), W = m.width, H = m.height;
+    if (inv === null) {
+      let ce = 0, nc = 0, co = 0, no = 0, all = 0;
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const q = a[y * W + x]; all += q;
+        if (y > H * .35 && y < H * .65 && x > W * .4 && x < W * .6) { ce += q; nc++; }
+        else if ((y < H * .15 || y > H * .85) && (x < W * .15 || x > W * .85)) { co += q; no++; }
+      }
+      const mean = all / (W * H); if (mean > .03 && mean < .7) inv = ce / nc < co / no;
+    }
+    const dd = mid.data;
+    for (let i = 0; i < W * H; i++) {
+      let q = a[i]; if (inv) q = 1 - q;
+      const t = Math.min(1, Math.max(0, (q - .3) / .4)); dd[i * 4 + 3] = t * t * (3 - 2 * t) * 255;
+    }
+    mkx.putImageData(mid, 0, 0);
+  });
+  pctx.globalCompositeOperation = "source-over"; pctx.drawImage(v, 0, 0, pc.width, pc.height);
+  pctx.globalCompositeOperation = "destination-in"; pctx.drawImage(mk, 0, 0, pc.width, pc.height);
+}
+
+// ---------- loop utama
+function label(txt, x, y, col) {
+  ctx.font = "600 15px system-ui,sans-serif"; ctx.lineWidth = 3; ctx.strokeStyle = "#000"; ctx.fillStyle = col;
+  ctx.strokeText(txt, x, y); ctx.fillText(txt, x, y);
+}
+function mirrored(img) {
+  ctx.save(); if (facing === "user") { ctx.translate(c.width, 0); ctx.scale(-1, 1); }
+  ctx.drawImage(img, 0, 0, c.width, c.height); ctx.restore();
+}
+function loop() {
+  const w = c.width, h = c.height;
+  let hands;
+  if (v.currentTime !== lastT && v.readyState >= 2) {
+    lastT = v.currentTime;
+    const res = landmarker.detectForVideo(v, performance.now());
+    hands = loop.last = res.landmarks.map(l => l.map(q => ({ x: (facing === "user" ? 1 - q.x : q.x) * w, y: q.y * h })));
+  } else hands = loop.last || [];
+
+  const t = performance.now() / 1000, aktif = [], isMetal = hands.some(metal);
+  if (isMetal) {
+    aktif.push("Disko");
+    let ok = false;
+    if (seg) { try { segment(); ok = true; } catch (e) { seg = null; } }
+    if (ok) { discoBG(t); mirrored(pc); }
+    else { mirrored(v); ctx.save(); ctx.globalAlpha = .55; discoBG(t); ctx.restore(); }
+  } else mirrored(v);
+  if (hands.some(thumbDown)) { aktif.push("Hujan+Petir"); rain.draw(); }
+  if (love(hands)) {
+    aktif.push("Love");
+    spawnLove((hands[0][8].x + hands[1][8].x) / 2, (hands[0][8].y + hands[1][8].y) / 2, 4);
+  }
+  drawLove();
+
+  for (const p of hands) {
+    if (showLines) {
+      ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.lineWidth = 2;
+      for (const [a, b] of EDGES) { ctx.beginPath(); ctx.moveTo(p[a].x, p[a].y); ctx.lineTo(p[b].x, p[b].y); ctx.stroke(); }
+      ctx.fillStyle = "#ff4d8d"; for (const q of p) { ctx.beginPath(); ctx.arc(q.x, q.y, 3.5, 0, 7); ctx.fill(); }
+    }
+    const u = up(p), nama = NAMA.filter((_, i) => u[i]).join(", ");
+    label(`${u.filter(Boolean).length} jari`, p[0].x - 25, p[0].y + 30, "#7dff9b");
+    if (nama) label(nama, p[0].x - 25, p[0].y + 50, "#ffd27d");
+  }
+  $("efek").textContent = aktif.length ? "Efek: " + aktif.join(" + ") : "";
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
