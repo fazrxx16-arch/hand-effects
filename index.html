@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Hand Effects</title>
+<style>
+:root{--bg:#150f24;--ink:#fff;--pink:#ff4d8d;--cyan:#38e8ff}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+canvas{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;display:none}
+video{display:none}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;gap:18px;padding:32px;padding-top:max(32px,env(safe-area-inset-top))}
+#start h1{font-size:clamp(40px,12vw,72px);line-height:1;letter-spacing:-.03em}
+#start p{max-width:34ch;line-height:1.5;opacity:.85}
+ul{list-style:none;padding:0;display:grid;gap:8px;max-width:34ch}
+li{padding:10px 14px;border-radius:12px;background:rgba(255,255,255,.07)}
+button{font:inherit;font-weight:700;border:0;border-radius:999px;padding:16px 28px;background:var(--pink);color:#fff;width:fit-content}
+button:focus-visible{outline:3px solid var(--cyan);outline-offset:3px}
+#msg{min-height:1.4em;color:var(--cyan);font-size:14px}
+#hud{position:fixed;left:0;right:0;bottom:0;padding:12px 14px calc(12px + env(safe-area-inset-bottom));display:none;gap:10px;align-items:center;justify-content:space-between;background:linear-gradient(transparent,rgba(0,0,0,.6));font-size:13px;text-shadow:0 1px 3px #000}
+#hud button{padding:10px 16px;font-size:13px;background:rgba(255,255,255,.2)}
+#efek{position:fixed;top:max(12px,env(safe-area-inset-top));left:14px;display:none;font-weight:700;text-shadow:0 1px 4px #000}
+</style>
+</head>
+<body>
+<div id="start">
+  <h1>Hand Effects</h1>
+  <p>Arahkan tangan ke kamera depan, lalu coba tiga gestur ini.</p>
+  <ul>
+    <li>Jempol ke bawah: hujan dan petir</li>
+    <li>Dua tangan membentuk hati: love beterbangan</li>
+    <li>Telunjuk dan kelingking naik: disko dan laser</li>
+  </ul>
+  <button id="go">Nyalakan kamera</button>
+  <div id="msg" role="status"></div>
+</div>
+<video id="v" playsinline muted></video>
+<canvas id="c"></canvas>
+<div id="efek"></div>
+<div id="hud"><span>Jempol bawah, love, metal</span><span><button id="garis">Garis tangan</button> <button id="flip">Balik kamera</button></span></div>
+
+<script type="module">
+import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $ = id => document.getElementById(id);
+const v = $("v"), c = $("c"), ctx = c.getContext("2d"), msg = $("msg");
+const NAMA = ["Jempol", "Telunjuk", "Tengah", "Manis", "Kelingking"];
+const LASER = ["#ff00ff", "#00ffff", "#00ff00", "#ff8000", "#ffff00"];
+const EDGES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+let landmarker, facing = "user", stream, showLines = true, lastT = -1;
+
+// ---------- kamera & model
+async function startCam() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width: { ideal: 720 }, height: { ideal: 1280 } }, audio: false });
+  v.srcObject = stream;
+  await v.play();
+  c.width = v.videoWidth; c.height = v.videoHeight;
+  rain.init(c.width, c.height);
+}
+$("go").onclick = async () => {
+  $("go").disabled = true;
+  try {
+    msg.textContent = "Memuat model tangan…";
+    const fs = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    const opts = d => ({ baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: d },
+      runningMode: "VIDEO", numHands: 2, minHandDetectionConfidence: .6, minTrackingConfidence: .6 });
+    try { landmarker = await HandLandmarker.createFromOptions(fs, opts("GPU")); }
+    catch { landmarker = await HandLandmarker.createFromOptions(fs, opts("CPU")); }
+    msg.textContent = "Meminta izin kamera…";
+    await startCam();
+    $("start").style.display = "none";
+    c.style.display = "block"; $("hud").style.display = "flex"; $("efek").style.display = "block";
+    requestAnimationFrame(loop);
+  } catch (e) {
+    $("go").disabled = false;
+    msg.textContent = "Gagal: " + (e.name === "NotAllowedError" ? "izin kamera ditolak. Aktifkan di pengaturan browser." : e.message + " (halaman harus dibuka lewat HTTPS)");
+  }
+};
+$("garis").onclick = () => showLines = !showLines;
+$("flip").onclick = async () => { facing = facing === "user" ? "environment" : "user"; await startCam(); };
+
+// ---------- gestur
+const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const size = p => d(p[0], p[9]) + 1e-6;
+function up(p) {
+  const r = [d(p[4], p[17]) > d(p[3], p[17]) * 1.1];
+  for (const [t, q] of [[8,6],[12,10],[16,14],[20,18]]) r.push(d(p[t], p[0]) > d(p[q], p[0]) * 1.05);
+  return r;
+}
+const thumbDown = p => { const u = up(p); return u[0] && !u.slice(1).some(Boolean) && p[4].y > p[0].y + size(p) * .5; };
+const metal = p => { const u = up(p); return u[1] && u[4] && !u[2] && !u[3]; };
+function love(h) {
+  if (h.length < 2) return false;
+  const [a, b] = h, s = (size(a) + size(b)) / 2;
+  return d(a[8], b[8]) < s * .9 && d(a[4], b[4]) < s && a[4].y > a[8].y && b[4].y > b[8].y;
+}
+
+// ---------- efek: hujan + petir
+const rain = {
+  drops: [], flash: 0, bolt: null, next: 0, w: 0, h: 0,
+  mk(any) { return { x: Math.random() * this.w, y: any ? Math.random() * this.h : -Math.random() * this.h * .3, l: 14 + Math.random() * 18, k: 1 + Math.random() } },
+  init(w, h) { this.w = w; this.h = h; this.drops = Array.from({ length: 200 }, () => this.mk(true)); },
+  draw() {
+    const { w, h } = this;
+    ctx.fillStyle = "rgba(10,10,30,.4)"; ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = "rgba(200,220,240,.75)"; ctx.lineCap = "round";
+    for (const o of this.drops) {
+      o.y += o.l * .9; o.x -= 3;
+      if (o.y > h) Object.assign(o, this.mk(false));
+      ctx.lineWidth = o.k; ctx.beginPath(); ctx.moveTo(o.x, o.y); ctx.lineTo(o.x + 3, o.y - o.l); ctx.stroke();
+    }
+    const now = performance.now();
+    if (now > this.next) {
+      let x = w * (.15 + Math.random() * .7), y = 0; const pts = [[x, y]];
+      const end = h * (.5 + Math.random() * .4);
+      while (y < end) { x += (Math.random() - .5) * 80; y += 25 + Math.random() * 30; pts.push([x, y]); }
+      this.bolt = pts; this.flash = 1; this.next = now + 800 + Math.random() * 1400;
+    }
+    if (this.flash > .05) {
+      ctx.beginPath(); this.bolt.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+      ctx.lineJoin = "round"; ctx.strokeStyle = "#fff"; ctx.lineWidth = 6; ctx.stroke();
+      ctx.strokeStyle = "#ffe0a0"; ctx.lineWidth = 2; ctx.stroke();
+      ctx.fillStyle = `rgba(255,255,255,${.35 * this.flash})`; ctx.fillRect(0, 0, w, h);
+      this.flash *= .8;
+    }
+  }
+};
+
+// ---------- efek: love
+const hearts = [];
+function heart(x, y, s) {
+  ctx.beginPath();
+  for (let i = 0; i <= 40; i++) {
+    const t = i / 40 * Math.PI * 2;
+    const px = 16 * Math.sin(t) ** 3, py = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
+    i ? ctx.lineTo(x + px * s / 16, y - py * s / 16) : ctx.moveTo(x + px * s / 16, y - py * s / 16);
+  }
+  ctx.closePath();
+}
+function spawnHearts(x, y, n) {
+  const cols = ["#ff69b4", "#ff1493", "#ffb6c1", "#ff5078"];
+  for (let i = 0; i < n; i++) hearts.push({ x: x + (Math.random() - .5) * 80, y: y + (Math.random() - .5) * 60,
+    vy: 1.5 + Math.random() * 2.5, vx: Math.random() - .5, s: 12 + Math.random() * 26, life: 1, c: cols[i % 4] });
+}
+function drawHearts() {
+  for (let i = hearts.length - 1; i >= 0; i--) {
+    const o = hearts[i]; o.y -= o.vy; o.x += o.vx + Math.sin(o.y / 25) * .8; o.life -= .012;
+    if (o.life <= 0) { hearts.splice(i, 1); continue; }
+    ctx.globalAlpha = Math.min(1, o.life * 1.5); heart(o.x, o.y, o.s);
+    ctx.fillStyle = o.c; ctx.fill(); ctx.strokeStyle = "#fff"; ctx.lineWidth = 1; ctx.stroke();
+  }
+  ctx.globalAlpha = 1; if (hearts.length > 300) hearts.splice(0, hearts.length - 300);
+}
+
+// ---------- efek: disko + laser
+function disco(t) {
+  const { width: w, height: h } = c;
+  ctx.save(); ctx.globalCompositeOperation = "lighter";
+  for (let i = 0; i < 7; i++) {
+    const x = (Math.sin(t * 1.3 + i * 1.7) * .5 + .5) * w, y = (Math.cos(t * 1.1 + i * 2.3) * .5 + .5) * h;
+    ctx.fillStyle = `hsla(${(t * 60 + i * 50) % 360},100%,50%,.35)`;
+    ctx.beginPath(); ctx.arc(x, y, 60 + 30 * Math.sin(t * 3 + i), 0, 7); ctx.fill();
+  }
+  const em = [[0, h], [w / 2, h], [w, h], [w / 4, 0], [3 * w / 4, 0]], L = Math.hypot(w, h);
+  em.forEach(([ex, ey], ei) => {
+    const base = Math.atan2(h / 2 - ey, w / 2 - ex);
+    for (let k = 0; k < 5; k++) {
+      const a = base + 55 * Math.PI / 180 * Math.sin(t * 1.7 + k * .9 + ei * 1.3);
+      ctx.beginPath(); ctx.moveTo(ex, ey); ctx.lineTo(ex + Math.cos(a) * L, ey + Math.sin(a) * L);
+      ctx.strokeStyle = LASER[ei]; ctx.globalAlpha = .3; ctx.lineWidth = 9; ctx.stroke();
+      ctx.globalAlpha = 1; ctx.lineWidth = 2; ctx.stroke();
+    }
+  });
+  ctx.restore();
+}
+
+// ---------- loop utama
+function label(txt, x, y, col) {
+  ctx.font = "600 15px system-ui,sans-serif"; ctx.lineWidth = 3; ctx.strokeStyle = "#000"; ctx.fillStyle = col;
+  ctx.strokeText(txt, x, y); ctx.fillText(txt, x, y);
+}
+function loop() {
+  const { width: w, height: h } = c;
+  ctx.save();
+  if (facing === "user") { ctx.translate(w, 0); ctx.scale(-1, 1); }
+  ctx.drawImage(v, 0, 0, w, h); ctx.restore();
+
+  let hands = [];
+  if (v.currentTime !== lastT && v.readyState >= 2) {
+    lastT = v.currentTime;
+    const res = landmarker.detectForVideo(v, performance.now());
+    hands = res.landmarks.map(l => l.map(q => ({ x: (facing === "user" ? 1 - q.x : q.x) * w, y: q.y * h })));
+    loop.last = hands;
+  } else hands = loop.last || [];
+
+  const t = performance.now() / 1000, aktif = [];
+  if (hands.some(thumbDown)) { aktif.push("Hujan+Petir"); rain.draw(); }
+  if (hands.some(metal)) { aktif.push("Disko+Laser"); disco(t); }
+  if (love(hands)) {
+    aktif.push("Love");
+    spawnHearts((hands[0][8].x + hands[1][8].x) / 2, (hands[0][8].y + hands[1][8].y) / 2, 4);
+  }
+  drawHearts();
+
+  for (const p of hands) {
+    if (showLines) {
+      ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.lineWidth = 2;
+      for (const [a, b] of EDGES) { ctx.beginPath(); ctx.moveTo(p[a].x, p[a].y); ctx.lineTo(p[b].x, p[b].y); ctx.stroke(); }
+      ctx.fillStyle = "#ff4d8d"; for (const q of p) { ctx.beginPath(); ctx.arc(q.x, q.y, 3.5, 0, 7); ctx.fill(); }
+    }
+    const u = up(p), nama = NAMA.filter((_, i) => u[i]).join(", ");
+    label(`${u.filter(Boolean).length} jari`, p[0].x - 25, p[0].y + 30, "#7dff9b");
+    if (nama) label(nama, p[0].x - 25, p[0].y + 50, "#ffd27d");
+  }
+  $("efek").textContent = aktif.length ? "Efek: " + aktif.join(" + ") : "";
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
